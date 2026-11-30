@@ -101,7 +101,7 @@ func TestFraming(t *testing.T) {
 					for _, writer := range writers {
 						name := fmt.Sprintf("z:%v, s:%v, r:%s, n:%d w:%s", compress, isServer, chunker.name, n, writer.name)
 
-						w, err := wc.NextWriter(TextMessage)
+						w, err := wc.NextWriter(BinaryMessage)
 						if err != nil {
 							t.Errorf("%s: wc.NextWriter() returned %v", name, err)
 							continue
@@ -118,7 +118,7 @@ func TestFraming(t *testing.T) {
 						}
 
 						opCode, r, err := rc.NextReader()
-						if err != nil || opCode != TextMessage {
+						if err != nil || opCode != BinaryMessage {
 							t.Errorf("%s: NextReader() returned %d, r, %v", name, opCode, err)
 							continue
 						}
@@ -144,6 +144,131 @@ func TestFraming(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestMessageUTF8Validation(t *testing.T) {
+	payloads := []struct {
+		name  string
+		data  []byte
+		valid bool
+	}{
+		{"ascii", []byte("hello"), true},
+		{"multibyte", []byte("hello, 世界 🌍"), true},
+		{"empty", nil, true},
+		{"max code point", []byte{0xf4, 0x8f, 0xbf, 0xbf}, true},
+		{"overlong", []byte{'a', 0xc0, 0xaf}, false},
+		{"surrogate", []byte{0xed, 0xa0, 0x80}, false},
+		{"lone continuation", []byte{0x80}, false},
+		{"truncated", []byte{0xe4, 0xb8}, false},
+		{"out of range", []byte{0xf4, 0x90, 0x80, 0x80}, false},
+	}
+
+	for _, compress := range []bool{false, true} {
+		for _, tt := range payloads {
+			name := fmt.Sprintf("compress:%v %s", compress, tt.name)
+			var connBuf bytes.Buffer
+			var closeBuf bytes.Buffer
+			wc := newTestConn(nil, &connBuf, false)
+			rc := newTestConn(&connBuf, &closeBuf, true)
+			if compress {
+				wc.newCompressionWriter = compressNoContextTakeover
+				rc.newDecompressionReader = decompressNoContextTakeover
+			}
+			if err := wc.WriteMessage(TextMessage, tt.data); err != nil {
+				t.Fatalf("%s: WriteMessage() returned %v", name, err)
+			}
+			_, p, err := rc.ReadMessage()
+			if tt.valid {
+				if err != nil {
+					t.Fatalf("%s: ReadMessage() returned %v", name, err)
+				}
+				if !bytes.Equal(p, tt.data) {
+					t.Fatalf("%s: ReadMessage() = %v, want %v", name, p, tt.data)
+				}
+				continue
+			}
+			if err == nil {
+				t.Fatalf("%s: ReadMessage() did not return error", name)
+			}
+			// The connection must report the error to the peer with close
+			// code 1007 (invalid frame payload data).
+			code := CloseInvalidFramePayloadData
+			if f := closeBuf.Bytes(); len(f) < 4 || f[0] != 0x88 ||
+				int(f[1]) != len(f)-2 ||
+				f[2] != byte(code>>8) || f[3] != byte(code) {
+				t.Fatalf("%s: close frame = %v, want code 1007", name, f)
+			}
+			// The error is permanent.
+			if _, _, err := rc.NextReader(); err == nil {
+				t.Fatalf("%s: NextReader() after error did not return error", name)
+			}
+		}
+	}
+
+	// Binary message payloads are not validated.
+	var connBuf bytes.Buffer
+	wc := newTestConn(nil, &connBuf, false)
+	rc := newTestConn(&connBuf, nil, true)
+	invalid := []byte{0xc0, 0xaf}
+	if err := wc.WriteMessage(BinaryMessage, invalid); err != nil {
+		t.Fatalf("WriteMessage() returned %v", err)
+	}
+	if _, p, err := rc.ReadMessage(); err != nil || !bytes.Equal(p, invalid) {
+		t.Fatalf("ReadMessage() = %v, %v", p, err)
+	}
+}
+
+func TestMessageUTF8Fragmented(t *testing.T) {
+	// A multi-byte sequence split across frames is valid; a sequence that is
+	// still incomplete at the final frame is not.
+	tests := []struct {
+		name   string
+		frames [][]byte
+		valid  bool
+	}{
+		{"split sequence", [][]byte{{'a', 0xe4}, {0xb8, 0x96, 'b'}}, true},
+		{"invalid continuation", [][]byte{{0xe4, 0xb8}, {'x'}}, false},
+		{"truncated at fin", [][]byte{{'a'}, {0xe4, 0xb8}}, false},
+	}
+	for _, tt := range tests {
+		var connBuf bytes.Buffer
+		var closeBuf bytes.Buffer
+		wc := newTestConn(nil, &connBuf, false)
+		rc := newTestConn(&connBuf, &closeBuf, true)
+
+		w, err := wc.NextWriter(TextMessage)
+		if err != nil {
+			t.Fatalf("%s: NextWriter() returned %v", tt.name, err)
+		}
+		mw := w.(*messageWriter)
+		last := len(tt.frames) - 1
+		for _, f := range tt.frames[:last] {
+			if _, err := mw.Write(f); err != nil {
+				t.Fatalf("%s: Write() returned %v", tt.name, err)
+			}
+			if err := mw.flushFrame(false, nil); err != nil {
+				t.Fatalf("%s: flushFrame() returned %v", tt.name, err)
+			}
+		}
+		if _, err := mw.Write(tt.frames[last]); err != nil {
+			t.Fatalf("%s: Write() returned %v", tt.name, err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatalf("%s: Close() returned %v", tt.name, err)
+		}
+
+		_, p, err := rc.ReadMessage()
+		if tt.valid {
+			if err != nil {
+				t.Fatalf("%s: ReadMessage() returned %v", tt.name, err)
+			}
+			if want := bytes.Join(tt.frames, nil); !bytes.Equal(p, want) {
+				t.Fatalf("%s: ReadMessage() = %v, want %v", tt.name, p, want)
+			}
+		} else if err == nil {
+			t.Fatalf("%s: ReadMessage() did not return error", tt.name)
 		}
 	}
 }

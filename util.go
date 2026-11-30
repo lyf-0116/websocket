@@ -197,6 +197,73 @@ func equalASCIIFold(s, t string) bool {
 	return s == t
 }
 
+// utf8Validator incrementally validates UTF-8 encoded text. The zero value
+// is ready to use. Validation state is carried across calls to write, so a
+// single validator can check a message split across multiple frames.
+type utf8Validator struct {
+	rem int  // continuation bytes remaining in the current sequence
+	min byte // minimum value allowed for the next byte
+	max byte // maximum value allowed for the next byte
+	bad bool // true once an invalid byte has been consumed
+}
+
+// advance consumes a single byte and reports whether the byte is valid at
+// this position in the stream. The min/max bounds on the byte following a
+// lead byte reject overlong encodings, UTF-16 surrogate halves and code
+// points above U+10FFFF.
+func (v *utf8Validator) advance(b byte) bool {
+	if v.bad {
+		return false
+	}
+	if v.rem > 0 {
+		if b < v.min || b > v.max {
+			v.bad = true
+			return false
+		}
+		v.rem--
+		v.min, v.max = 0x80, 0xbf
+		return true
+	}
+	switch {
+	case b < 0x80:
+	case b >= 0xc2 && b <= 0xdf:
+		v.rem, v.min, v.max = 1, 0x80, 0xbf
+	case b == 0xe0:
+		v.rem, v.min, v.max = 2, 0xa0, 0xbf
+	case b >= 0xe1 && b <= 0xec || b >= 0xee && b <= 0xef:
+		v.rem, v.min, v.max = 2, 0x80, 0xbf
+	case b == 0xed:
+		v.rem, v.min, v.max = 2, 0x80, 0x9f
+	case b == 0xf0:
+		v.rem, v.min, v.max = 3, 0x90, 0xbf
+	case b >= 0xf1 && b <= 0xf3:
+		v.rem, v.min, v.max = 3, 0x80, 0xbf
+	case b == 0xf4:
+		v.rem, v.min, v.max = 3, 0x80, 0x8f
+	default:
+		v.bad = true
+		return false
+	}
+	return true
+}
+
+// write consumes p and reports whether all bytes in p are valid in sequence.
+func (v *utf8Validator) write(p []byte) bool {
+	for _, b := range p {
+		if !v.advance(b) {
+			return false
+		}
+	}
+	return true
+}
+
+// accept reports whether the bytes consumed so far form complete, valid
+// UTF-8. It returns false if any byte was invalid or if a multi-byte
+// sequence is truncated at the end of the stream.
+func (v *utf8Validator) accept() bool {
+	return !v.bad && v.rem == 0
+}
+
 // tokenListContainsValue returns true if the 1#token header with the given
 // name contains a token equal to value with ASCII case folding.
 func tokenListContainsValue(header http.Header, name string, value string) bool {

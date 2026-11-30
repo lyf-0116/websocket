@@ -999,6 +999,9 @@ func (c *Conn) handleProtocolError(message string) error {
 // NextReader returns the next data message received from the peer. The
 // returned messageType is either TextMessage or BinaryMessage.
 //
+// The reader for a text message returns an error if the message payload is
+// not valid UTF-8.
+//
 // There can be at most one open reader on a connection. NextReader discards
 // the previous message if the application has not already consumed it.
 //
@@ -1028,6 +1031,13 @@ func (c *Conn) NextReader() (messageType int, r io.Reader, err error) {
 			c.reader = c.messageReader
 			if c.readDecompress {
 				c.reader = c.newDecompressionReader(c.reader)
+			}
+			if frameType == TextMessage {
+				// Wrap the (possibly decompressing) reader so that the
+				// validator sees the message payload, not the compressed
+				// bytes. A fresh utf8Reader starts with zero validation
+				// state, so the state does not leak into the next message.
+				c.reader = &utf8Reader{c: c, r: c.reader}
 			}
 			return frameType, c.reader, nil
 		}
@@ -1095,6 +1105,44 @@ func (r *messageReader) Read(b []byte) (int, error) {
 
 func (r *messageReader) Close() error {
 	return nil
+}
+
+// utf8Reader wraps the reader for a text message and validates that the
+// payload is well-formed UTF-8 as required by RFC 6455. The validation
+// state lives as long as the reader, so it spans all frames of a fragmented
+// message.
+type utf8Reader struct {
+	c     *Conn
+	r     io.Reader
+	valid utf8Validator
+}
+
+func (r *utf8Reader) Read(b []byte) (int, error) {
+	n, err := r.r.Read(b)
+	if !r.valid.write(b[:n]) {
+		return 0, r.fail()
+	}
+	if err == io.EOF && !r.valid.accept() {
+		// The message ended in the middle of a multi-byte sequence.
+		return n, r.fail()
+	}
+	return n, err
+}
+
+func (r *utf8Reader) Close() error {
+	// Propagate the close to the decompression reader, if any.
+	if closer, ok := r.r.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func (r *utf8Reader) fail() error {
+	// Make a best effort to send a close message describing the problem.
+	data := FormatCloseMessage(CloseInvalidFramePayloadData, "invalid utf8 payload in text message")
+	_ = r.c.WriteControl(CloseMessage, data, time.Now().Add(writeWait))
+	r.c.readErr = errors.New("websocket: invalid utf8 payload in text message")
+	return r.c.readErr
 }
 
 // ReadMessage is a helper method for getting a reader using NextReader and
