@@ -108,7 +108,21 @@ func (u *Upgrader) selectSubprotocol(r *http.Request, responseHeader http.Header
 			}
 		}
 	} else if responseHeader != nil {
-		return responseHeader.Get("Sec-Websocket-Protocol")
+		return headerGetFold(responseHeader, "Sec-WebSocket-Protocol")
+	}
+	return ""
+}
+
+// headerGetFold returns the first value associated with the named header
+// field, matching the field name case-insensitively. http.Header.Get only
+// finds keys stored in canonical form, but callers may insert the RFC-style
+// capitalization (for example "Sec-WebSocket-Protocol") directly into the
+// header map.
+func headerGetFold(h http.Header, name string) string {
+	for key, values := range h {
+		if strings.EqualFold(key, name) && len(values) > 0 {
+			return values[0]
+		}
 	}
 	return ""
 }
@@ -159,6 +173,21 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHeade
 	}
 
 	subprotocol := u.selectSubprotocol(r, responseHeader)
+
+	// The negotiated subprotocol must be one of the protocols offered by
+	// the client. selectSubprotocol chooses from the offer when
+	// Upgrader.Subprotocols is set; the responseHeader fallback delegates the
+	// choice to the application, so validate that choice against the offer
+	// here. This must happen before Hijack and before the 101 response is
+	// written: once the upgrade response is on the wire it cannot be
+	// withdrawn, and the connection would be left with an agreed protocol
+	// that the client never offered.
+	clientProtocols := Subprotocols(r)
+	if subprotocol != "" && !subprotocolListContains(clientProtocols, subprotocol) {
+		return u.returnError(w, r, http.StatusBadRequest,
+			"websocket: selected Sec-WebSocket-Protocol "+subprotocol+
+				" is not included in the client's Sec-WebSocket-Protocol offer")
+	}
 
 	// Negotiate PMCE
 	var compress bool
@@ -237,7 +266,11 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHeade
 		p = append(p, "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"...)
 	}
 	for k, vs := range responseHeader {
-		if k == "Sec-Websocket-Protocol" {
+		// The negotiated protocol is written once from c.subprotocol above.
+		// Skip any application-supplied protocol header regardless of its
+		// casing so that it can never be copied into the 101 as a second,
+		// unvalidated source of the effective protocol.
+		if strings.EqualFold(k, "Sec-WebSocket-Protocol") {
 			continue
 		}
 		for _, v := range vs {
@@ -339,6 +372,18 @@ func Subprotocols(r *http.Request) []string {
 	return protocols
 }
 
+// subprotocolListContains reports whether protocol is an element of the
+// offered protocol list. Subprotocol names are compared exactly, matching
+// the selection in Upgrader.selectSubprotocol.
+func subprotocolListContains(protocols []string, protocol string) bool {
+	for _, p := range protocols {
+		if p == protocol {
+			return true
+		}
+	}
+	return false
+}
+
 // IsWebSocketUpgrade returns true if the client requested upgrade to the
 // WebSocket protocol.
 func IsWebSocketUpgrade(r *http.Request) bool {
@@ -370,4 +415,3 @@ func (b *brNetConn) Read(p []byte) (n int, err error) {
 func (b *brNetConn) NetConn() net.Conn {
 	return b.Conn
 }
-

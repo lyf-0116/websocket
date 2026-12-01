@@ -370,8 +370,27 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		return nil, resp, ErrBadHandshake
 	}
 
+	// The server must select one of the subprotocols offered in the
+	// request. Validate the response against the offer actually sent rather
+	// than trusting the name returned by the server; otherwise the two peers
+	// can settle on different protocols while both believe the handshake
+	// succeeded.
+	selectedSubprotocol := resp.Header.Get("Sec-Websocket-Protocol")
+	if selectedSubprotocol != "" &&
+		!subprotocolListContains(sentSubprotocols(req.Header), selectedSubprotocol) {
+		return nil, resp, ErrBadHandshake
+	}
+
+	// Install per-message compression only when the client offered the
+	// permessage-deflate extension. A server that returns the extension
+	// without a matching offer is ignored instead of enabling compression
+	// that was never negotiated.
+	clientOfferedCompression := headerOffersCompression(req.Header)
 	for _, ext := range parseExtensions(resp.Header) {
 		if ext[""] != "permessage-deflate" {
+			continue
+		}
+		if !clientOfferedCompression {
 			continue
 		}
 		_, snct := ext["server_no_context_takeover"]
@@ -385,7 +404,7 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader([]byte{}))
-	conn.subprotocol = resp.Header.Get("Sec-Websocket-Protocol")
+	conn.subprotocol = selectedSubprotocol
 
 	if err := netConn.SetDeadline(time.Time{}); err != nil {
 		return nil, resp, err
@@ -396,6 +415,49 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 	netConn = nil
 
 	return conn, resp, nil
+}
+
+// sentSubprotocols returns the subprotocol tokens carried by the request's
+// Sec-WebSocket-Protocol header(s). Dial writes request headers with the
+// RFC example capitalization (for example "Sec-WebSocket-Protocol") directly
+// into the header map instead of using the canonical key, so field names
+// are matched case-insensitively and every header value is parsed.
+func sentSubprotocols(h http.Header) []string {
+	var protocols []string
+	for key, values := range h {
+		if !strings.EqualFold(key, "Sec-WebSocket-Protocol") {
+			continue
+		}
+		for _, value := range values {
+			for _, protocol := range strings.Split(value, ",") {
+				protocol = strings.TrimSpace(protocol)
+				if protocol != "" {
+					protocols = append(protocols, protocol)
+				}
+			}
+		}
+	}
+	return protocols
+}
+
+// headerOffersCompression reports whether the request offers the
+// permessage-deflate extension in a Sec-WebSocket-Extensions header.
+func headerOffersCompression(h http.Header) bool {
+	for key, values := range h {
+		if !strings.EqualFold(key, "Sec-WebSocket-Extensions") {
+			continue
+		}
+		for _, value := range values {
+			for _, ext := range parseExtensions(http.Header{
+				"Sec-Websocket-Extensions": {value},
+			}) {
+				if ext[""] == "permessage-deflate" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Returns the dial function to establish the connection to either the backend
